@@ -7,6 +7,12 @@ adheres to [Semantic Versioning](https://semver.org), and the changelog is maint
 automatically by [Knope](https://knope.tech) from
 [Conventional Commits](https://www.conventionalcommits.org).
 
+## 0.3.4 (2026-12-17)
+
+### Features
+
+- add snapshots, restore and verified garbage collection
+
 ## 0.3.3 (2026-10-21)
 
 ### Features
