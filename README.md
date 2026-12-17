@@ -66,6 +66,89 @@ Scan complete!
   Space saved:     2.1 GB (50.0%)
 ```
 
+### Rescan and review removals
+
+Scans are additive by default. Use a separate virtual target for each source if
+you plan to prune. The default target is the entire archive root. The scanner
+skips its own archive directory when it sits under the source, skips symlinks,
+and preserves literal backslashes in Unix filenames. It reports names that
+cannot be represented as UTF-8 archive paths in the scan error log.
+
+```sh
+dedup scan --source ~/photos --target /photos
+dedup snapshot create before-cleanup
+dedup scan --source ~/photos --target /photos --prune --dry-run
+dedup scan --source ~/photos --target /photos --prune
+```
+
+The preview lists paths that would disappear, including an old file replaced
+by a directory or vice versa. It walks the tree without storing new content. The
+actual scan traverses the source again. Use the same rules and check that the
+expected volume is mounted before applying removals. **An empty, readable
+directory is a valid source** and will prune its target. Ignored subtrees
+encountered during the scan are protected. A traversal or ingestion error
+during pruning rolls back the metadata transaction. Cancellation also rolls
+back metadata. Unreferenced blobs can remain until garbage collection.
+
+Scans use file size, modification time with nanosecond precision, permissions
+and content presence to skip unchanged files. Rows from older versions are
+rehashed on the first scan. Add `--verify` to the scan command to rehash the
+source even when timestamps have been preserved or the filesystem has coarse
+timestamp resolution.
+
+### Snapshots and restore
+
+```sh
+dedup snapshot create weekly
+dedup snapshot list
+dedup restore /photos --snapshot weekly -o ./photos-weekly
+dedup restore /photos/image.jpg --snapshot weekly -o ./old-image.jpg
+dedup restore / -o ./restored
+dedup snapshot delete weekly
+```
+
+Each name identifies an immutable copy of the complete metadata tree at
+creation. Snapshots share the archive's blobs and need space for their metadata.
+They live on the same disk as the archive. Keep a separate backup for disk
+failure. Snapshots are explicit and survive subsequent scans, moves, pruning
+and migration to FastCDC. Use a release that understands snapshots when
+migrating an archive containing them.
+
+Restore accepts a file or directory and a new destination under an existing
+parent. It stages the result beside the destination, verifies content and
+restores empty directories, modification times and Unix permission bits
+(where available). Ownership, ACLs, creation times and special mode bits are
+not restored. Without `--snapshot`, restore uses the current tree. The new
+commands accept `--store /path/to/archive` and default to `.store`.
+
+### Verify and reclaim storage
+
+```sh
+dedup verify
+dedup verify --repair-index
+dedup stats
+dedup gc --dry-run
+dedup gc --apply
+```
+
+Close the archive in the desktop app before using the CLI. `verify` checks the
+current tree, snapshots, referenced manifests, lengths, chunk and file hashes,
+and the live duplicate index. If the index has stale or missing associations,
+`--repair-index` rebuilds it transactionally after content checks pass. It
+cannot reconstruct missing data. Rescan available originals with `scan --verify`
+to republish damaged content, then verify the archive again.
+
+`stats` reports byte lengths of recognized blobs and database files. Shared
+bytes count each blob referenced by multiple paths or saved versions once.
+Reclaimable bytes count unreferenced blobs. These figures exclude filesystem
+allocation overhead, lock files and temporary files.
+
+`gc` previews totals by default. Add `--dry-run` to list each candidate blob
+and manifest. Both modes verify the live tree and every snapshot
+before proceeding. Only `--apply` removes orphaned manifests and blobs.
+Deleting a snapshot releases its references. Database files may retain free
+pages for reuse. After an interruption, rerun the preview before applying.
+
 ### Migrate an existing archive to FastCDC
 
 In the desktop app, open **Manage archives**, expand **Archive options** on the
@@ -183,6 +266,9 @@ dedup duplicates
 
 ### Extract a file
 
+`cat -o` replaces its destination only after verification. Output to stdout
+is streamed, so discard piped data if the command fails.
+
 ```sh
 dedup cat /photos/vacation/img1.jpg -o restored.jpg
 ```
@@ -230,8 +316,12 @@ stores are removed automatically. `DEDUP_BENCH_THREADS` selects CPU concurrency,
 `DEDUP_BENCH_PROFILE` filters profile names, and `DEDUP_BENCH_FS_ROOT` places
 temporary stores on the filesystem being measured. Measure representative data before choosing a
 custom profile; smaller chunks can improve sharing while increasing I/O and
-metadata costs. Normal scanning currently reads each file into memory; migration
-and `ContentStore::copy_to` stream content with bounded chunk buffers.
+metadata costs. Scanning, migration and extraction stream file data. The scanner uses a bounded
+queue and up to eight file workers by default. FastCDC computes the file hash
+during chunking. Legacy scans hash first and then compress on a second pass.
+Directory bundles use temporary disk space for the uncompressed TAR. Allow
+space for concurrent bundles. Metadata, manifests and pruning inventories
+still scale with the number of paths and chunks.
 
 ## Project structure
 

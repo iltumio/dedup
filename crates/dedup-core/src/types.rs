@@ -170,6 +170,8 @@ pub struct ScanOptions {
     /// When set, store entries under the scan target that are absent from the
     /// source get pruned (deletion detection). Off by default; scans are additive.
     pub prune_deleted: bool,
+    /// Rehash all source files even if their metadata matches.
+    pub verify: bool,
     /// Optional parallelism limit (None = auto-select, capped by the scanner).
     pub parallelism: Option<usize>,
 }

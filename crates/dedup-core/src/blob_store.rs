@@ -102,7 +102,8 @@ pub(crate) struct BlobStore {
 }
 
 impl BlobStore {
-    pub(crate) fn open(root: PathBuf, sharded: bool, cleanup: bool) -> Result<Self> {
+    pub(crate) fn open(root: PathBuf, version: u32, cleanup: bool) -> Result<Self> {
+        let sharded = version == 3;
         fs::create_dir_all(&root)?;
         let bulk_sync = bulk_sync_supported();
         // Open BEFORE any chunk writes: syncfs error accounting is sampled when
@@ -117,7 +118,7 @@ impl BlobStore {
             None
         };
         let mut flat = HashSet::new();
-        if cleanup {
+        if version >= 2 {
             for entry in fs::read_dir(&root)? {
                 let entry = entry?;
                 let name = entry.file_name();
@@ -128,8 +129,10 @@ impl BlobStore {
                             flat.insert(cid);
                         }
                     }
-                    remove_temporary(&entry.path(), &name)?;
-                } else if sharded && entry.file_type()?.is_dir() && is_hex(&name, 2) {
+                    if cleanup {
+                        remove_temporary(&entry.path(), &name)?;
+                    }
+                } else if cleanup && sharded && entry.file_type()?.is_dir() && is_hex(&name, 2) {
                     for leaf in fs::read_dir(entry.path())? {
                         let leaf = leaf?;
                         if leaf.file_type()?.is_dir()
@@ -156,7 +159,7 @@ impl BlobStore {
             #[cfg(target_os = "linux")]
             persistence,
             flat: Mutex::new(flat),
-            track_flat_publications: cleanup && !sharded,
+            track_flat_publications: version == 2,
             directories: Mutex::new(HashSet::new()),
             buckets: std::array::from_fn(|_| Mutex::new(VerifiedCache::default())),
             #[cfg(test)]
@@ -297,7 +300,9 @@ impl BlobStore {
             return Some(metadata.len());
         }
         // Changed, corrupt or deleted blobs never inherit a cached verification.
-        if self.read(cid).is_err() {
+        let mut hasher = blake3::Hasher::new();
+        std::io::copy(&mut self.reader(cid).ok()?, &mut hasher).ok()?;
+        if crate::content_store::hash_cid(&hasher).ok()? != *cid {
             return None;
         }
         if let Some(fingerprint) = fingerprint {
@@ -338,10 +343,23 @@ impl BlobStore {
 
     // Legacy blobs can be many gigabytes: compress straight into the temporary
     // file instead of retaining a second whole-file compressed buffer in RAM.
-    pub(crate) fn store(&self, cid: &Cid, data: &[u8]) -> Result<(u64, bool)> {
+    pub(crate) fn store(&self, cid: &Cid, mut data: impl Read) -> Result<(u64, bool)> {
         self.publish_with(cid, true, |file| {
             let mut encoder = FrameEncoder::new(file);
-            encoder.write_all(data)?;
+            let mut hasher = blake3::Hasher::new();
+            let mut buf = vec![0; 256 * 1024];
+            loop {
+                let n = data.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                encoder.write_all(&buf[..n])?;
+            }
+            ensure!(
+                crate::content_store::hash_cid(&hasher)? == *cid,
+                "content CID mismatch: {cid}"
+            );
             Ok(encoder.finish()?.metadata()?.len())
         })
     }

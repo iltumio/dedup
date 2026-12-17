@@ -24,6 +24,7 @@ pub struct AppState {
     pub migration_cancelled: Arc<AtomicBool>,
     pub migration_job: Arc<Mutex<Option<String>>>,
     pub config_path: PathBuf,
+    previews: Arc<Mutex<Vec<tempfile::TempDir>>>,
 }
 
 impl AppState {
@@ -43,6 +44,7 @@ impl AppState {
             migration_cancelled: Arc::new(AtomicBool::new(false)),
             migration_job: Arc::new(Mutex::new(None)),
             config_path,
+            previews: Default::default(),
         }
     }
 
@@ -63,7 +65,7 @@ impl AppState {
         if store.is_none() {
             let path = self.store_path.lock().map_err(|e| e.to_string())?;
             if path.exists() {
-                *store = Some(Store::open(&path).map_err(|e| e.to_string())?);
+                *store = Some(Store::open_existing(&path).map_err(|e| e.to_string())?);
             }
         }
         Ok(store)
@@ -191,20 +193,25 @@ pub async fn open_file(state: State<'_, AppState>, path: String) -> Result<(), S
                 .as_ref()
                 .ok_or_else(|| "No store loaded.".to_string())?;
 
-            let data = store.read_file(&path).map_err(|e| e.to_string())?;
+            let filename = path.rsplit('/').next().unwrap_or_default();
+            if filename.is_empty()
+                || std::path::Path::new(filename).file_name()
+                    != Some(std::ffi::OsStr::new(filename))
+            {
+                return Err("Invalid preview filename".into());
+            }
+            let dir = tempfile::Builder::new()
+                .prefix("dedup-preview-")
+                .tempdir()
+                .map_err(|e| e.to_string())?;
+            let tmp_path = dir.path().join(filename);
+            store
+                .extract_file(&path, &tmp_path)
+                .map_err(|e| e.to_string())?;
             drop(store_guard);
-
-            // Extract the original filename from the virtual path
-            let filename = path.rsplit('/').next().unwrap_or("file");
-
-            // Write to a temp file preserving the original name so the OS picks the right app
-            let tmp_dir = std::env::temp_dir().join("dedup-preview");
-            std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
-            let tmp_path = tmp_dir.join(filename);
-            std::fs::write(&tmp_path, &data).map_err(|e| e.to_string())?;
-
             crate::file_open::launch(&tmp_path)?;
-
+            // External viewers may read lazily. Keep private previews until app exit.
+            state.previews.lock().map_err(|e| e.to_string())?.push(dir);
             Ok(())
         })
         .await
@@ -300,6 +307,8 @@ pub async fn scan_directory(
 
     // Spawn the heavy scanning work on a blocking thread
     let result = tokio::task::spawn_blocking(move || {
+        let last = std::cell::Cell::new(None::<std::time::Instant>);
+        let pending = std::cell::Cell::new(None);
         let stats = store
             .scan_into_with_options_and_cancellation(
                 &source_path,
@@ -309,13 +318,26 @@ pub async fn scan_directory(
                     rules,
                     prune_deleted: false,
                     parallelism: None,
+                    ..Default::default()
                 },
-                move |progress: &ScanProgress| {
-                    let _ = app.emit("scan-progress", progress.clone());
+                |progress: &ScanProgress| {
+                    if last
+                        .get()
+                        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(100))
+                    {
+                        let _ = app.emit("scan-progress", progress);
+                        last.set(Some(std::time::Instant::now()));
+                        pending.set(None);
+                    } else {
+                        pending.set(Some(progress.clone()));
+                    }
                 },
                 || cancel_flag.load(Ordering::Relaxed),
             )
             .map_err(|e| e.to_string());
+        if let Some(progress) = pending.take() {
+            let _ = app.emit("scan-progress", progress);
+        }
         (store, stats)
     })
     .await
@@ -602,7 +624,7 @@ pub async fn import_workspace(
             }
 
             // Open the store to compute stats
-            let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
+            let store = Store::open_existing(&store_dir).map_err(|e| e.to_string())?;
             let (
                 total_files,
                 total_dirs,

@@ -272,8 +272,44 @@ where
         source_store.content.format_version() == 1,
         "source already uses FastCDC; migration requires a legacy store"
     );
-    let snapshot = source_store.metadata.snapshot()?;
-    let snapshot_hash = *blake3::hash(&bincode::serialize(&snapshot)?).as_bytes();
+    let crate::metadata::Version {
+        tree: snapshot,
+        attrs,
+    } = source_store.metadata.current_version()?;
+    // Preserve the checkpoint digest of older archives with no extended metadata.
+    let mut hash = blake3::Hasher::new();
+    bincode::serialize_into(&mut hash, &snapshot)?;
+    let names = source_store.metadata.snapshot_names()?;
+    if !attrs.is_empty() || !names.is_empty() {
+        bincode::serialize_into(&mut hash, &attrs)?;
+    }
+    let mut groups = BTreeMap::<String, MigrationGroup>::new();
+    for (path, meta) in snapshot.files {
+        let key = cid::cid_from_bytes(&meta.cid)?.to_string();
+        let extra = attrs.get(&path).copied();
+        groups
+            .entry(key)
+            .or_default()
+            .files
+            .push((path, meta, extra));
+    }
+    // Snapshot-only files need verified chunks, but must never become live paths.
+    for name in &names {
+        let version = source_store.metadata.version(Some(name))?;
+        bincode::serialize_into(&mut hash, &(name, &version))?;
+        for (path, meta) in &version.tree.files {
+            let key = cid::cid_from_bytes(&meta.cid)?.to_string();
+            let group = groups.entry(key).or_insert_with(|| MigrationGroup {
+                files: vec![(path.clone(), meta.clone(), None)],
+                historical: true,
+            });
+            ensure!(
+                group.files[0].1.original_size == meta.original_size,
+                "snapshot file length mismatch"
+            );
+        }
+    }
+    let snapshot_hash = *hash.finalize().as_bytes();
 
     // Read from the metadata snapshot, not a disk walk: a dedicated child
     // directory is safe even when the legacy archive occupies a volume root.
@@ -349,16 +385,8 @@ where
         root: destination.clone(),
     };
     target.content.enable_sharded_writes()?;
-    let mut groups = BTreeMap::new();
-    for (path, meta) in snapshot.files {
-        let file_cid = cid::cid_from_bytes(&meta.cid)?;
-        groups
-            .entry(cid::cid_to_string(&file_cid))
-            .or_insert_with(Vec::new)
-            .push((path, meta));
-    }
-    let total_bytes = groups.values().try_fold(0u64, |sum, files| {
-        sum.checked_add(files[0].1.original_size)
+    let total_bytes = groups.values().try_fold(0u64, |sum, group| {
+        sum.checked_add(group.files[0].1.original_size)
             .context("archive size overflow")
     })?;
     let workers = options.workers.min(groups.len().max(1));
@@ -455,7 +483,38 @@ where
             "migration cancelled; run the same command to resume"
         );
         tracker.phase(MigrationPhase::Finalizing);
-        target.metadata.write_batch(&[], &snapshot.dirs, true)?;
+        target.metadata.edit(|writer| {
+            for (path, dir) in &snapshot.dirs {
+                writer.dir(path, dir, attrs.get(path).copied())?;
+            }
+            Ok(())
+        })?;
+        let mut sizes = BTreeMap::new();
+        // Load one saved tree at a time instead of retaining the entire history.
+        for name in &names {
+            let mut version = source_store.metadata.version(Some(name))?;
+            for (_, meta) in &mut version.tree.files {
+                ensure!(
+                    !should_cancel(),
+                    "migration cancelled; run the same command to resume"
+                );
+                let cid = cid::cid_from_bytes(&meta.cid)?;
+                if let std::collections::btree_map::Entry::Vacant(entry) = sizes.entry(cid) {
+                    entry.insert(
+                        target
+                            .content
+                            .compressed_size(&cid)?
+                            .context("missing snapshot content")?,
+                    );
+                }
+                meta.compressed_size = sizes[&cid];
+            }
+            target.metadata.import_snapshot(name, &version)?;
+        }
+        ensure!(
+            !should_cancel(),
+            "migration cancelled; run the same command to resume"
+        );
         state.complete = true;
         write_state(&destination, &state, false)?;
         tracker.phase(MigrationPhase::Completed);
@@ -587,11 +646,17 @@ impl<F: Fn(&MigrationProgress)> ProgressTracker<'_, F> {
     }
 }
 
+#[derive(Default)]
+struct MigrationGroup {
+    files: Vec<(String, FileMetadata, Option<crate::metadata::Attributes>)>,
+    historical: bool,
+}
+
 fn migrate_file<F, C>(
     source: &Store,
     target: &Store,
     cid_string: String,
-    files: Vec<(String, FileMetadata)>,
+    group: MigrationGroup,
     worker: usize,
     tracker: &ProgressTracker<'_, F>,
     should_cancel: &C,
@@ -605,12 +670,13 @@ where
         "migration cancelled; run the same command to resume"
     );
     let file_cid = cid::cid_from_string(&cid_string)?;
+    let files = group.files;
     let expected_size = files[0].1.original_size;
     let path = &files[0].0;
     ensure!(
         files
             .iter()
-            .all(|(_, meta)| meta.original_size == expected_size),
+            .all(|(_, meta, _)| meta.original_size == expected_size),
         "inconsistent source sizes for CID {file_cid}"
     );
     let bytes = |n| tracker.bytes(worker, n);
@@ -679,14 +745,15 @@ where
             .compressed_size(&file_cid)?
             .context("missing migrated content")?,
     };
-    let files = files
-        .into_iter()
-        .map(|(path, mut meta)| {
-            meta.compressed_size = stored_size;
-            (path, meta, cid_string.clone())
-        })
-        .collect::<Vec<_>>();
-    target.metadata.write_batch(&files, &[], true)?;
+    if !group.historical {
+        target.metadata.edit(|writer| {
+            for (path, mut meta, extra) in files {
+                meta.compressed_size = stored_size;
+                writer.file(&path, &meta, &cid_string, extra)?;
+            }
+            Ok(())
+        })?;
+    }
     tracker.complete(worker, expected_size, resumed);
     Ok(())
 }

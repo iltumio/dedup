@@ -7,6 +7,7 @@ edition = "2021"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+tempfile = "3"
 dedup-core = { path = "../../crates/dedup-core" }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
@@ -25,7 +26,6 @@ open = "5.3.3"
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }
-tempfile = "3"
 
 [features]
 default = ["custom-protocol"]

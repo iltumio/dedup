@@ -20,7 +20,7 @@ const DIRS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("dirs");
 
 type EntryTable<'a> = redb::Table<'a, &'static str, &'static [u8]>;
 
-fn validate_virtual_path(path: &str) -> Result<()> {
+pub(crate) fn validate_virtual_path(path: &str) -> Result<()> {
     anyhow::ensure!(
         path == "/"
             || (path.starts_with('/')
@@ -102,24 +102,36 @@ fn refresh_parent(paths: &EntryTable<'_>, dirs: &mut EntryTable<'_>, path: &str)
             }
         }
     }
-    let mut meta = match dirs.get(path)? {
-        Some(value) => bincode::deserialize::<DirMetadata>(value.value())?,
-        None => DirMetadata {
-            child_count: 0,
-            modified: 0,
-        },
+    let (mut meta, attrs) = match dirs.get(path)? {
+        Some(value) => {
+            let meta = bincode::deserialize::<DirMetadata>(value.value())?;
+            let attrs = entries::attributes(&meta, value.value())?;
+            (meta, attrs)
+        }
+        None => (
+            DirMetadata {
+                child_count: 0,
+                modified: 0,
+            },
+            None,
+        ),
     };
     meta.child_count = children.len() as u64;
-    let encoded = bincode::serialize(&meta)?;
+    let encoded = entries::encode(&meta, attrs)?;
     dirs.insert(path, encoded.as_slice())?;
     Ok(())
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct MetadataSnapshot {
     pub files: Vec<(String, FileMetadata)>,
     pub dirs: Vec<(String, DirMetadata)>,
 }
+
+mod entries;
+mod versions;
+pub(crate) use entries::{Attributes, EntryWriter};
+pub(crate) use versions::Version;
 
 /// Wrapper around a redb database for filesystem metadata.
 pub struct MetadataDb {
@@ -268,44 +280,16 @@ impl MetadataDb {
 
     /// Take a consistent, deterministic snapshot for migration and accounting.
     pub(crate) fn snapshot(&self) -> Result<MetadataSnapshot> {
-        let txn = self.db.begin_read()?;
-        let paths = txn.open_table(PATHS_TABLE)?;
-        let dirs = txn.open_table(DIRS_TABLE)?;
-        let mut snapshot = MetadataSnapshot {
-            files: Vec::new(),
-            dirs: Vec::new(),
-        };
-        for row in paths.iter()? {
-            let (path, bytes) = row?;
-            snapshot.files.push((
-                path.value().to_owned(),
-                bincode::deserialize(bytes.value())?,
-            ));
-        }
-        for row in dirs.iter()? {
-            let (path, bytes) = row?;
-            snapshot.dirs.push((
-                path.value().to_owned(),
-                bincode::deserialize(bytes.value())?,
-            ));
-        }
-        Ok(snapshot)
+        Ok(self.current_version()?.tree)
     }
 
     /// Insert or update file metadata for a virtual path.
     pub fn insert_file(&self, path: &str, meta: &FileMetadata, cid_str: &str) -> Result<()> {
-        let encoded = bincode::serialize(meta).context("failed to serialize FileMetadata")?;
-
-        let write_txn = self.db.begin_write()?;
-        {
-            let mut paths = write_txn.open_table(PATHS_TABLE)?;
-            paths.insert(path, encoded.as_slice())?;
-
-            let mut cid_paths = write_txn.open_multimap_table(CID_PATHS_TABLE)?;
-            cid_paths.insert(cid_str, path)?;
-        }
-        write_txn.commit()?;
-        Ok(())
+        self.write_batch(
+            &[(path.to_owned(), meta.clone(), cid_str.to_owned())],
+            &[],
+            true,
+        )
     }
 
     /// Insert or update directory metadata for a virtual path.
@@ -333,21 +317,12 @@ impl MetadataDb {
             write_txn.set_durability(Durability::None);
         }
         {
-            let mut paths = write_txn.open_table(PATHS_TABLE)?;
-            let mut cid_paths = write_txn.open_multimap_table(CID_PATHS_TABLE)?;
-            let mut dirs_table = write_txn.open_table(DIRS_TABLE)?;
-
+            let mut entries = EntryWriter::open(&write_txn)?;
             for (path, meta, cid_str) in files {
-                let encoded =
-                    bincode::serialize(meta).context("failed to serialize FileMetadata")?;
-                paths.insert(path.as_str(), encoded.as_slice())?;
-                cid_paths.insert(cid_str.as_str(), path.as_str())?;
+                entries.file(path, meta, cid_str, None)?;
             }
-
             for (path, meta) in dirs {
-                let encoded =
-                    bincode::serialize(meta).context("failed to serialize DirMetadata")?;
-                dirs_table.insert(path.as_str(), encoded.as_slice())?;
+                entries.dir(path, meta, None)?;
             }
         }
         write_txn.commit()?;
@@ -376,58 +351,21 @@ impl MetadataDb {
         scope_prefix: &str,
         seen: &std::collections::HashSet<String>,
     ) -> Result<u64> {
-        let write_txn = self.db.begin_write()?;
-        let mut removed = 0u64;
-        {
-            let mut paths = write_txn.open_table(PATHS_TABLE)?;
-            let mut cid_paths = write_txn.open_multimap_table(CID_PATHS_TABLE)?;
-            let mut dirs = write_txn.open_table(DIRS_TABLE)?;
-
-            let mut stale_files: Vec<(String, String)> = Vec::new();
-            {
-                let range = paths.range::<&str>(scope_prefix..)?;
-                for item in range {
-                    let (key, value) = item?;
-                    let key_str = key.value();
-                    if !key_str.starts_with(scope_prefix) {
-                        break;
-                    }
-                    if !seen.contains(key_str) {
-                        let meta: FileMetadata = bincode::deserialize(value.value())
-                            .context("failed to deserialize FileMetadata")?;
-                        let cid_str =
-                            crate::cid::cid_to_string(&crate::cid::cid_from_bytes(&meta.cid)?);
-                        stale_files.push((key_str.to_string(), cid_str));
-                    }
+        self.edit(|entries| {
+            let mut removed = 0;
+            for (path, is_dir) in self.paths_in(scope_prefix)? {
+                if seen.contains(&path) {
+                    continue;
                 }
-            }
-            for (path, cid_str) in &stale_files {
-                paths.remove(path.as_str())?;
-                cid_paths.remove(cid_str.as_str(), path.as_str())?;
+                if is_dir {
+                    entries.remove_dir(&path)?;
+                } else {
+                    entries.remove_file(&path)?;
+                }
                 removed += 1;
             }
-
-            let mut stale_dirs: Vec<String> = Vec::new();
-            {
-                let range = dirs.range::<&str>(scope_prefix..)?;
-                for item in range {
-                    let (key, _value) = item?;
-                    let key_str = key.value();
-                    if !key_str.starts_with(scope_prefix) {
-                        break;
-                    }
-                    if !seen.contains(key_str) {
-                        stale_dirs.push(key_str.to_string());
-                    }
-                }
-            }
-            for path in &stale_dirs {
-                dirs.remove(path.as_str())?;
-                removed += 1;
-            }
-        }
-        write_txn.commit()?;
-        Ok(removed)
+            Ok(removed)
+        })
     }
 
     /// List immediate children of a directory.

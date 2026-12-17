@@ -117,16 +117,20 @@ pub struct ContentStore {
 impl ContentStore {
     /// New stores use FastCDC; existing legacy stores retain their format.
     pub fn open(root: &Path) -> Result<Self> {
-        Self::open_impl(root, None)
+        Self::open_impl(root, None, true)
     }
 
     /// Create a sharded v3 store, or reopen one with exactly the requested profile.
     pub fn open_with_profile(root: &Path, profile: ChunkingProfile) -> Result<Self> {
         profile.validate()?;
-        Self::open_impl(root, Some(profile))
+        Self::open_impl(root, Some(profile), true)
     }
 
-    fn open_impl(root: &Path, requested: Option<ChunkingProfile>) -> Result<Self> {
+    pub(crate) fn open_existing(root: &Path) -> Result<Self> {
+        Self::open_impl(root, None, false)
+    }
+
+    fn open_impl(root: &Path, requested: Option<ChunkingProfile>, cleanup: bool) -> Result<Self> {
         let db_path = root.join("content.redb");
         let blobs_dir = root.join("blobs");
         let legacy =
@@ -138,7 +142,7 @@ impl ContentStore {
             );
             fs::create_dir_all(&blobs_dir)?;
             return Ok(Self {
-                blobs: BlobStore::open(blobs_dir, false, false)?,
+                blobs: BlobStore::open(blobs_dir, 1, false)?,
                 layout_version: 1,
                 chunk_pool: None,
                 manifests: None,
@@ -205,7 +209,7 @@ impl ContentStore {
             (3, profile)
         };
         fs::create_dir_all(&blobs_dir)?;
-        let blobs = BlobStore::open(blobs_dir, layout_version == 3, true)?;
+        let blobs = BlobStore::open(blobs_dir, layout_version, cleanup)?;
         sync_dir(root)?;
         Ok(Self {
             blobs,
@@ -280,7 +284,7 @@ impl ContentStore {
         self.profile
     }
 
-    fn blob_path(&self, cid: &Cid) -> PathBuf {
+    pub(crate) fn blob_path(&self, cid: &Cid) -> PathBuf {
         self.blobs.path(cid)
     }
 
@@ -319,7 +323,7 @@ impl ContentStore {
             Ok(Some(manifest)) => manifest.chunks.iter().all(|chunk| {
                 cid_util::cid_from_bytes(&chunk.cid).is_ok_and(|cid| self.blob_path(&cid).is_file())
             }),
-            Ok(None) => self.blob_path(cid).is_file(),
+            Ok(None) => self.manifests.is_none() && self.blob_path(cid).is_file(),
             Err(_) => false,
         }
     }
@@ -330,24 +334,26 @@ impl ContentStore {
     }
 
     pub(crate) fn store_detailed(&self, cid: &Cid, data: &[u8]) -> Result<StoredContent> {
+        if self.profile.is_none() {
+            ensure!(cid_util::compute_cid(data) == *cid, "content CID mismatch");
+            return self.ingest_legacy(cid, data);
+        }
         self.store_reader(cid, data)
     }
 
     /// Streaming ingestion used by migration. Chunks become durable before the
     /// manifest is committed; interrupted writes can leave only unreferenced chunks.
-    pub(crate) fn store_reader(&self, cid: &Cid, mut reader: impl Read) -> Result<StoredContent> {
-        let Some(profile) = self.profile else {
-            let mut data = Vec::new();
-            reader.read_to_end(&mut data)?;
-            ensure!(cid_util::compute_cid(&data) == *cid, "content CID mismatch");
-            let (size, created) = self.store_blob(cid, &data)?;
-            return Ok(StoredContent {
-                compressed_size: size,
-                new_bytes: if created { size } else { 0 },
-                new_file: created,
-            });
-        };
-        let was_complete = self.manifest(cid).ok().flatten().is_some() && self.exists(cid);
+    pub(crate) fn store_reader(&self, cid: &Cid, reader: impl Read) -> Result<StoredContent> {
+        let profile = self.profile.context("chunk ingestion requires FastCDC")?;
+        Ok(self.ingest_chunks(reader, profile, Some(cid))?.1)
+    }
+
+    pub(crate) fn ingest_chunks(
+        &self,
+        reader: impl Read,
+        profile: ChunkingProfile,
+        expected: Option<&Cid>,
+    ) -> Result<(Cid, StoredContent, u64)> {
         let mut manifest = Manifest {
             version: 1,
             size: 0,
@@ -430,7 +436,11 @@ impl ContentStore {
                 return Err(error).context("failed to read chunk source");
             }
         }
-        verify_hash(cid, &hasher)?;
+        let actual = hash_cid(&hasher)?;
+        if let Some(cid) = expected {
+            ensure!(*cid == actual, "content CID mismatch: {cid}");
+        }
+        let cid = &actual;
         self.blobs.sync_directories(directories)?;
         let encoded = bincode::serialize(&manifest)?;
         let key = cid_util::cid_to_string(cid);
@@ -446,15 +456,24 @@ impl ContentStore {
             new_bytes += encoded.len() as u64;
         }
         let compressed_size = sizes.values().sum::<u64>() + encoded.len() as u64;
-        Ok(StoredContent {
-            compressed_size,
-            new_bytes,
-            new_file: !was_complete,
-        })
+        Ok((
+            actual,
+            StoredContent {
+                compressed_size,
+                new_bytes,
+                new_file: new_manifest || new_bytes > 0,
+            },
+            manifest.size,
+        ))
     }
 
-    fn store_blob(&self, cid: &Cid, data: &[u8]) -> Result<(u64, bool)> {
-        self.blobs.store(cid, data)
+    pub(crate) fn ingest_legacy(&self, cid: &Cid, reader: impl Read) -> Result<StoredContent> {
+        let (size, created) = self.blobs.store(cid, reader)?;
+        Ok(StoredContent {
+            compressed_size: size,
+            new_bytes: if created { size } else { 0 },
+            new_file: created,
+        })
     }
 
     fn read_blob(&self, cid: &Cid) -> Result<Vec<u8>> {
@@ -595,9 +614,13 @@ fn default_chunk_threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
 }
 
-fn verify_hash(cid: &Cid, hasher: &blake3::Hasher) -> Result<()> {
+pub(crate) fn hash_cid(hasher: &blake3::Hasher) -> Result<Cid> {
     let hash = cid::multihash::Multihash::<64>::wrap(0x1e, hasher.finalize().as_bytes())?;
-    if Cid::new_v1(0x55, hash) != *cid {
+    Ok(Cid::new_v1(0x55, hash))
+}
+
+fn verify_hash(cid: &Cid, hasher: &blake3::Hasher) -> Result<()> {
+    if hash_cid(hasher)? != *cid {
         bail!("content CID mismatch: {cid}");
     }
     Ok(())
@@ -626,6 +649,56 @@ pub(crate) fn lock_file(path: &Path) -> Result<fs::File> {
     Ok(file)
 }
 
+impl ContentStore {
+    pub(crate) fn referenced_blobs(&self, cid: &Cid) -> Result<HashSet<Cid>> {
+        if self.manifests.is_none() {
+            return Ok(HashSet::from([*cid]));
+        }
+        let manifest = self
+            .manifest(cid)?
+            .with_context(|| format!("missing manifest: {cid}"))?;
+        manifest
+            .chunks
+            .into_iter()
+            .map(|chunk| cid_util::cid_from_bytes(&chunk.cid))
+            .collect()
+    }
+
+    pub(crate) fn stale_manifests(&self, live: &HashSet<Cid>) -> Result<Vec<String>> {
+        let Some(db) = &self.manifests else {
+            return Ok(Vec::new());
+        };
+        let txn = db.begin_read()?;
+        let mut stale = Vec::new();
+        for row in txn.open_table(MANIFESTS)?.iter()? {
+            let (key, _) = row?;
+            let cid = cid_util::cid_from_string(key.value())?;
+            if !live.contains(&cid) {
+                stale.push(key.value().to_owned());
+            }
+        }
+        Ok(stale)
+    }
+
+    pub(crate) fn forget_manifests(&self, stale: &[String]) -> Result<()> {
+        if stale.is_empty() {
+            return Ok(());
+        }
+        let txn = self
+            .manifests
+            .as_ref()
+            .context("missing manifest database")?
+            .begin_write()?;
+        {
+            let mut table = txn.open_table(MANIFESTS)?;
+            for key in stale {
+                table.remove(key.as_str())?;
+            }
+        }
+        txn.commit()?;
+        Ok(())
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

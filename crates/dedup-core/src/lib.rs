@@ -9,12 +9,15 @@
 mod blob_store;
 pub mod cid;
 pub mod content_store;
+mod maintenance;
 pub mod metadata;
 pub mod migration;
+mod restore;
 pub mod scanner;
 pub mod types;
 
 pub use content_store::{ChunkingProfile, ContentStore, StorageStatsPhase, StorageStatsProgress};
+pub use maintenance::{GcReport, PhysicalStats};
 pub use metadata::MetadataDb;
 pub use types::{
     BuiltinScanPreset, DirEntry, DirMetadata, ExtensionStats, FileMetadata, ScanOptions,
@@ -104,7 +107,11 @@ impl Store {
         std::fs::create_dir_all(root)
             .with_context(|| format!("failed to create store root: {}", root.display()))?;
 
-        let content = ContentStore::open(root)?;
+        let content = if existing {
+            ContentStore::open_existing(root)?
+        } else {
+            ContentStore::open(root)?
+        };
         let db_path = root.join("metadata.redb");
         let metadata = if existing {
             MetadataDb::open_existing(&db_path)?
@@ -240,16 +247,40 @@ impl Store {
     ///
     /// Resolves path → whole-file CID → verified reconstructed content.
     pub fn read_file(&self, path: &str) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.copy_file_to(path, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// Stream a verified file. Discard output if the final digest check fails.
+    pub fn copy_file_to(&self, path: &str, output: impl std::io::Write) -> Result<u64> {
         let meta = self
             .metadata
             .get_file(path)?
             .with_context(|| format!("file not found: {path}"))?;
-
-        let file_cid = cid::cid_from_bytes(&meta.cid).context("invalid CID in file metadata")?;
-
-        self.content
-            .read(&file_cid)
+        self.copy_metadata_to(&meta, output)
             .with_context(|| format!("failed to read blob for: {path}"))
+    }
+
+    fn copy_metadata_to(&self, meta: &FileMetadata, output: impl std::io::Write) -> Result<u64> {
+        let size = self
+            .content
+            .copy_to(&cid::cid_from_bytes(&meta.cid)?, output)?;
+        anyhow::ensure!(size == meta.original_size, "metadata length mismatch");
+        Ok(size)
+    }
+
+    /// Publish only once the entire output has been verified.
+    pub fn extract_file(&self, path: &str, output: &Path) -> Result<u64> {
+        let parent = output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        let size = self.copy_file_to(path, &mut temp)?;
+        temp.as_file().sync_all()?;
+        temp.persist(output)?;
+        Ok(size)
     }
 
     /// Find all paths that share the same content as the file at `path`.
